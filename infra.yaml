@@ -1,0 +1,80 @@
+# Planta do servidor do GestorPRO na AWS: uma máquina EC2 com Docker, pronta para receber os containers.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Servidor EC2 do GestorPRO com Docker e Docker Compose
+
+# Parâmetros: a imagem do Amazon Linux 2023 vem do parâmetro público do SSM, sempre a mais recente.
+Parameters:
+  # Caminho público mantido pela AWS que aponta para a imagem atual do Amazon Linux 2023 (x86_64).
+  ImagemAmazonLinux:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+# Recursos: o que a AWS vai criar.
+Resources:
+  # Firewall da máquina: entrada liberada só para SSH (22) e para a API (8080), de qualquer origem.
+  GrupoDeSeguranca:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Libera SSH (22) e a API do GestorPRO (8080)
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 0.0.0.0/0
+
+  # Servidor t3.small na rede padrão da conta, sem par de chaves, que se prepara sozinho no primeiro boot.
+  Servidor:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.small
+      ImageId: !Ref ImagemAmazonLinux
+      SecurityGroupIds:
+        - !GetAtt GrupoDeSeguranca.GroupId
+      # Disco principal de 20 GB do tipo gp3.
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+      # Nome que aparece no console da AWS.
+      Tags:
+        - Key: Name
+          Value: gestorpro-servidor
+      # Script do primeiro boot: instala Docker e Compose e cria o swap.
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -euxo pipefail
+
+          # Docker pelo dnf, ligado junto com a máquina, e ec2-user no grupo docker
+          dnf install -y docker
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+
+          # Plugin Docker Compose: binário oficial da versão mais recente no GitHub
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
+            "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)"
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+          # Swap de 2 GB, que continua ligado depois de reiniciar
+          dd if=/dev/zero of=/swapfile bs=1M count=2048
+          chmod 600 /swapfile
+          mkswap /swapfile
+          swapon /swapfile
+          echo "/swapfile swap swap defaults 0 0" >> /etc/fstab
+
+# Saídas: o que a esteira precisa saber depois que a máquina existe.
+Outputs:
+  # Endereço público para acessar a API e entrar por SSH.
+  IpPublico:
+    Description: IP público do servidor
+    Value: !GetAtt Servidor.PublicIp
+  # Identificador da instância, usado para enviar a chave temporária de SSH.
+  IdDaInstancia:
+    Description: ID da instância EC2
+    Value: !Ref Servidor

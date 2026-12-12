@@ -1,0 +1,128 @@
+name: Deploy na AWS
+
+# Roda a cada push na main e também pelo botão "Run workflow"
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Um deploy por vez: o próximo espera o atual terminar
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      # Baixa o código do repositório
+      - name: Baixar o código
+        uses: actions/checkout@v5
+
+      # Entra na AWS com as chaves guardadas nos Secrets
+      - name: Entrar na AWS
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      # Cria ou atualiza o servidor com a planta infra.yaml (sem erro se nada mudou)
+      - name: Montar a sala (CloudFormation)
+        run: |
+          aws cloudformation deploy \
+            --stack-name gestorpro \
+            --template-file infra.yaml \
+            --no-fail-on-empty-changeset
+
+      # Lê o IP e o ID da instância nas saídas da stack e mostra o IP no resumo
+      - name: Ler as saídas da stack
+        run: |
+          IP_PUBLICO=$(aws cloudformation describe-stacks --stack-name gestorpro \
+            --query "Stacks[0].Outputs[?OutputKey=='IpPublico'].OutputValue" --output text)
+          ID_DA_INSTANCIA=$(aws cloudformation describe-stacks --stack-name gestorpro \
+            --query "Stacks[0].Outputs[?OutputKey=='IdDaInstancia'].OutputValue" --output text)
+          {
+            echo "IP_PUBLICO=$IP_PUBLICO"
+            echo "ID_DA_INSTANCIA=$ID_DA_INSTANCIA"
+          } >> "$GITHUB_ENV"
+          {
+            echo "### Servidor do GestorPRO"
+            echo "IP público: \`$IP_PUBLICO\`"
+            echo "API: http://$IP_PUBLICO:8080"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Constrói a imagem da API com o Dockerfile do projeto
+      - name: Construir a imagem
+        run: docker build -t gestorpro-api .
+
+      # Gera uma chave SSH descartável e o comando ssh-servidor, que libera a chave antes de cada conexão
+      - name: Preparar o acesso SSH
+        run: |
+          mkdir -p ~/.ssh ~/bin
+          ssh-keygen -t ed25519 -N "" -q -f ~/.ssh/deploy
+          cat > ~/bin/ssh-servidor <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          # A chave liberada vale 60 segundos, então ela é enviada de novo a cada conexão
+          aws ec2-instance-connect send-ssh-public-key \
+            --instance-id "$ID_DA_INSTANCIA" \
+            --instance-os-user ec2-user \
+            --ssh-public-key "file://$HOME/.ssh/deploy.pub" > /dev/null
+          ssh -i ~/.ssh/deploy \
+            -o StrictHostKeyChecking=accept-new \
+            -o BatchMode=yes \
+            -o ConnectTimeout=10 \
+            "ec2-user@$IP_PUBLICO" "$@"
+          EOF
+          chmod +x ~/bin/ssh-servidor
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      # Espera até 5 minutos o servidor terminar de instalar o Docker e o Compose
+      - name: Esperar o Docker no servidor
+        run: |
+          for tentativa in $(seq 1 30); do
+            if ssh-servidor 'docker compose version && docker info > /dev/null'; then
+              echo "Docker pronto no servidor."
+              exit 0
+            fi
+            echo "Tentativa $tentativa: Docker ainda não está pronto, esperando 10 segundos..."
+            sleep 10
+          done
+          echo "O Docker não ficou pronto em 5 minutos."
+          exit 1
+
+      # Envia a imagem, o compose.yaml e o .env montado com os Secrets para a pasta gestorpro
+      - name: Enviar os arquivos para o servidor
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          ssh-servidor 'mkdir -p gestorpro'
+          docker save gestorpro-api | gzip | ssh-servidor 'gunzip | docker load'
+          ssh-servidor 'cat > gestorpro/compose.yaml' < compose.yaml
+          printf 'DB_PASSWORD=%s\nJWT_SECRET=%s\n' "$DB_PASSWORD" "$JWT_SECRET" \
+            | ssh-servidor 'umask 077 && cat > gestorpro/.env'
+
+      # Sobe os containers com a imagem enviada e apaga só as imagens antigas sem nome (volumes ficam)
+      - name: Subir os containers
+        run: ssh-servidor 'cd gestorpro && docker compose up -d --no-build && docker image prune -f'
+
+      # Espera até 2 minutos a API responder 401 (no ar, pedindo token); se não, mostra o log e falha
+      - name: Conferir se a API está no ar
+        run: |
+          for tentativa in $(seq 1 24); do
+            CODIGO=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$IP_PUBLICO:8080/produtos" || true)
+            if [ "$CODIGO" = "401" ]; then
+              echo "API no ar em http://$IP_PUBLICO:8080"
+              exit 0
+            fi
+            echo "Tentativa $tentativa: resposta $CODIGO, esperando 5 segundos..."
+            sleep 5
+          done
+          echo "A API não respondeu em 2 minutos. Log do container:"
+          ssh-servidor 'cd gestorpro && docker compose logs --tail 200 api'
+          exit 1
